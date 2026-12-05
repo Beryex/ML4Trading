@@ -13,7 +13,10 @@
 4. Cost gate: a name survives only if |prediction| exceeds its round-trip cost estimate,
    ``cost_safety_factor`` x (round-trip spread fraction x spread + round-trip commission as a
    fraction of its estimated notional |w| x capital). Survivors are renormalized onto
-   min(1, gross_exposure_cap) and capped again.
+   min(1, gross_exposure_cap) and capped again. Impact-aware (``impact_aware``, rule A of
+   ``ml4trading.impact``): the threshold also counts cost_safety_factor x the planned order's
+   entry and exit impact, 2 x I(|w| x capital) -- the exit assumed as large as the entry --,
+   in the same single pass.
 Long weights are positive, short weights negative.
 """
 
@@ -96,6 +99,16 @@ def cost_gate(
     return k * round_trip_spread_fraction(costs) * costs.spread + k * comm_frac
 
 
+def round_trip_impact(
+    w: np.ndarray, symbols, *, trader: TraderConfig, capital: float, impact
+) -> np.ndarray:
+    """Rule A's addition to step 4's threshold: cost_safety_factor x the entry and the exit
+    impact of each selected name's planned order of |w| x capital dollars (``impact``: the
+    period's ``ml4trading.impact.OrderImpact``)."""
+    notional = np.abs(w) * float(capital)
+    return trader.cost_safety_factor * 2.0 * impact.rates(symbols, notional)
+
+
 def target_weights(
     scores: pd.DataFrame,
     *,
@@ -103,9 +116,12 @@ def target_weights(
     costs: CostConfig,
     capital: float,
     hold_overnight: bool,
+    impact=None,
 ) -> dict[str, float]:
     """``scores``: one period's rows with ``symbol``, ``prediction`` and ``open_px`` (the
-    entry price). Returns {symbol: signed weight} for the names to hold."""
+    entry price). Returns {symbol: signed weight} for the names to hold. ``impact`` (the
+    period's ``ml4trading.impact.OrderImpact``, given only under rule A) adds the planned
+    orders' impact to the cost gate and tallies the names it drops."""
     if trader.name != "proportional":
         raise ValueError(f"unknown trader {trader.name!r}")
     if scores.empty:
@@ -123,6 +139,13 @@ def target_weights(
     # cost gate
     gate = cost_gate(w, px[pos], trader=trader, costs=costs, capital=capital)
     keep = np.abs(pred[pos]) > gate
+    if impact is not None:
+        aware = np.abs(pred[pos]) > gate + round_trip_impact(
+            w, symbols[pos], trader=trader, capital=capital, impact=impact
+        )
+        impact.counts["gate_passed"] += int(keep.sum())
+        impact.counts["gate_dropped"] += int((keep & ~aware).sum())
+        keep = aware
     pos, w = pos[keep], w[keep]
     if pos.size == 0:
         return {}

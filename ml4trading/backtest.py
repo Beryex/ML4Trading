@@ -23,6 +23,7 @@ import pandas as pd
 
 from ml4trading.config import RunConfig
 from ml4trading.data import default_data_dir
+from ml4trading.impact import load_liquidity, needs_liquidity
 from ml4trading.metrics import summarize_by_year
 from ml4trading.pipeline import (
     benchmark_returns,
@@ -47,8 +48,9 @@ def backtest(run_dir: Path, data_dir: Path) -> dict:
     periods = window_periods(panel, path)
     benchmark = benchmark_returns(data_dir)
     daily_inputs = load_daily_inputs(cfg, data_dir, pool)
+    liquidity = load_liquidity(data_dir, pool) if needs_liquidity(cfg) else None
     book, positions, daily, metrics = score_book(
-        preds, panel, periods, cfg, benchmark, daily_inputs
+        preds, panel, periods, cfg, benchmark, daily_inputs, liquidity
     )
 
     out = run_dir / "backtest"

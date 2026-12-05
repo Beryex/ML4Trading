@@ -92,13 +92,15 @@ def ic_summary(ic: pd.Series) -> dict:
 
 def leg_pnl(positions: pd.DataFrame) -> dict:
     """The book's dollar P&L split by the side a row is on: gross, and net of every spread,
-    commission and borrow column. A row belongs to the long leg when it ends long, to the short
-    leg when it ends short, and -- when it ends flat -- to the side it just closed."""
+    commission, borrow and impact column. A row belongs to the long leg when it ends long, to
+    the short leg when it ends short, and -- when it ends flat -- to the side it just closed."""
     shares = positions["shares"].to_numpy(float)
     prev = positions["prev_shares"].to_numpy(float)
     side = np.where(shares != 0, np.sign(shares), np.sign(prev))
     gross = positions["gross"].to_numpy(float)
     net = gross - positions[_COST_COLUMNS].to_numpy(float).sum(axis=1)
+    if "impact" in positions:
+        net = net - positions["impact"].to_numpy(float)
     return {
         "long_gross": float(gross[side > 0].sum()),
         "long_net": float(net[side > 0].sum()),

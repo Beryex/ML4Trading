@@ -29,6 +29,12 @@ fold predicts a lookback of sessions before the predict window for it, scaled li
 and returns only the window. The fit, its early stopping and the validation R² stay on the model's
 own output, before the scaling and the average (``FoldResult.fit_predictions``).
 
+A fold's fit may be told to leave labels out (``fit_predict_fold``'s ``exclude_labels``: (symbol,
+period) rows of the panel, e.g. labels built on a suspect price). Those rows are not fitted on, so
+they take no part in the label transform either. Everything else reads the panel as it is: the
+features, the volatility a label is divided by, the early-stopping set and the predictions. It is
+off (None) by default.
+
 The features are ML4Investment's (``ml4trading.features.build_features``); with ``extra_features``
 the slow cross-sectional features of ``ml4trading.features.slow`` are joined on after them, before
 the model's own transform of the features, so a transform sees the new columns too. The frames are
@@ -82,6 +88,23 @@ class EarlyStop:
 #: rows' features and labels, the ``EarlyStop`` that chose them, and the features of every pool row
 #: of their periods -- None unless the model reads them (``_needs_eval_cross_section``).
 EvalSet = tuple[pd.DataFrame, np.ndarray, EarlyStop, pd.DataFrame | None]
+
+
+def excluded_rows(panel: pd.DataFrame, labels) -> np.ndarray:
+    """A mask of ``panel``'s rows, True at each (symbol, period) pair of ``labels`` (a period as
+    anything ``pd.Timestamp`` reads). A pair with no panel row is an error, so a misspelt symbol
+    or a period that is no period key cannot silently leave nothing out."""
+    mask = np.zeros(len(panel), dtype=bool)
+    pairs = [(str(symbol), pd.Timestamp(period)) for symbol, period in labels]
+    if not pairs:
+        return mask
+    keys = pd.MultiIndex.from_arrays([panel["symbol"], panel["period"]])
+    at = keys.get_indexer(pd.MultiIndex.from_tuples(pairs))
+    if (at < 0).any():
+        absent = [pair for pair, i in zip(pairs, at, strict=True) if i < 0]
+        raise ValueError(f"exclude_labels: no panel row for {absent}")
+    mask[at] = True
+    return mask
 
 
 class FitArtifact(ABC):
@@ -349,8 +372,16 @@ class LearnedModel(Model):
         return X[rows], label[rows], early_stop, X[in_periods] if cross_section else None
 
     def fit_predict_fold(
-        self, frames: Frames, fit_window, predict_window, early_stop: EarlyStop | None = None
+        self,
+        frames: Frames,
+        fit_window,
+        predict_window,
+        early_stop: EarlyStop | None = None,
+        exclude_labels=None,
     ) -> FoldResult:
+        """The fold's fit on ``fit_window`` and its predictions over ``predict_window``.
+        ``exclude_labels``: (symbol, period) rows whose labels the fit leaves out (module
+        docstring; ``excluded_rows``); None leaves none out."""
         panel = frames.panel
         X = frames.X.set_axis(
             pd.MultiIndex.from_arrays(
@@ -366,6 +397,8 @@ class LearnedModel(Model):
             fit[panel.index.get_indexer(rows_in(panel, fit_window).index)] = True
             fit &= np.isfinite(y_h)
             fit &= self._realized_by(panel, pd.Timestamp(fit_window[1]), exit_session)
+        if exclude_labels is not None:
+            fit &= ~excluded_rows(panel, exclude_labels)
         if not fit.any():
             return FoldResult(
                 empty_predictions(),

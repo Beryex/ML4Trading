@@ -3,13 +3,14 @@ book."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from ml4trading.book import daily_values, run_book
-from ml4trading.config import BENCHMARK, SESSION_MINUTES, RunConfig
+from ml4trading.book import Sleeve, daily_values, run_book
+from ml4trading.config import BENCHMARK, SESSION_MINUTES, RunConfig, TraderConfig
 from ml4trading.data import all_symbols, load_bars, load_dividends
 from ml4trading.metrics import summarize
 from ml4trading.models import Frames, get_model
@@ -74,9 +75,16 @@ def score_book(
     cfg: RunConfig,
     benchmark: pd.Series | None = None,
     daily_inputs=None,
+    liquidity: pd.DataFrame | None = None,
+    traders: Mapping[pd.Timestamp, TraderConfig] | None = None,
+    sleeve: Sleeve | None = None,
 ):
     """(book, positions, daily values, metrics) of ``predictions`` traded over ``periods``;
-    ``daily_inputs`` (``load_daily_inputs``) is required for a multi-session K."""
-    book, positions = run_book(predictions, panel, periods, cfg)
+    ``daily_inputs`` (``load_daily_inputs``) is required for a multi-session K, ``liquidity``
+    (``ml4trading.impact.liquidity``) when ``cfg`` charges or reacts to price impact; ``traders``
+    overrides ``cfg.trader`` on the periods it lists, ``sleeve`` holds a fixed fraction of the
+    budget in one symbol beside the model's book (both ``ml4trading.book.run_book``, off by
+    default)."""
+    book, positions = run_book(predictions, panel, periods, cfg, liquidity, traders, sleeve)
     daily = daily_values(book, positions, cfg.K, *(daily_inputs or (None, None)))
     return book, positions, daily, summarize(book, cfg.K, positions, benchmark, daily)

@@ -66,8 +66,11 @@ open, high, low, close and volume of 273 bars for one symbol, and on all but one
   included; companies that stopped trading (acquired, taken private, failed) are absent
   altogether; and nothing restricts a fold to the names that were in the top 500 at its own
   dates -- all 550 are candidates in every fold.
-- **Late listings.** 74 of the 500 start trading after 2016-01-04 (IPOs, spin-offs, listings) and
-  5 more have gaps; 423 have the full history. Of the 50 drop-outs, 8 start after 2016-01-04
+- **Late listings and gaps.** 75 of the 500 start trading after 2016-01-04 (IPOs, spin-offs,
+  listings; WTW only one session late, on 2016-01-05). Of the 425 that start on 2016-01-04, 26
+  miss sessions inside their span (5 miss three or more: FTS, GMBXF, MLYBY, NBIS and WBD; 21 miss
+  one or two) and AZO ends on 2026-08-28; 398 have every session to 2026-08-31 (a session can
+  still miss some of its bars). Of the 50 drop-outs, 8 start after 2016-01-04
   (DD and DOW at their current listings, 2017-09 and 2019-03: their predecessors' earlier
   years are not included) and FTV and VIV miss 3 and 1 sessions.
 - **One large company is missing:** Berkshire Hathaway (its class-B ticker could not be mapped

@@ -16,7 +16,7 @@ from ml4trading.features import CALENDAR
 from ml4trading.metrics import sharpe
 from ml4trading.models import FoldResult, Frames, get_model
 from ml4trading.models.base import empty_predictions, rows_in
-from ml4trading.models.learned.base import EarlyStop, FitArtifact, LearnedModel
+from ml4trading.models.learned.base import EarlyStop, FitArtifact, LearnedModel, excluded_rows
 from ml4trading.models.learned.horizon import horizon_labels, realized_by
 from ml4trading.models.learned.labels import LabelTransform
 from ml4trading.models.learned.linear import impute_by_period
@@ -148,6 +148,72 @@ def test_the_fit_reads_only_labelled_fit_rows(frames, method):
     got = _model(method).fit_predict_fold(Frames(panel, f.X), FIT, JUNE)
     pd.testing.assert_frame_equal(got.predictions, want.predictions)
     assert got.n_fit_rows == want.n_fit_rows == int(np.isfinite(rows_in(panel, FIT)["y"]).sum())
+
+
+#: Two fit-window labels to leave out, one period given as a string and one as a Timestamp.
+EXCLUDED = [("AAA", "2021-04-01"), ("BBB", pd.Timestamp("2021-04-05"))]
+EXCLUDE_CASES = [
+    ("linear", {}),
+    ("nonlinear", {}),
+    ("nonlinear", {"init_model": "linear", "risk_adjust": "vol"}),
+]
+
+
+@pytest.mark.parametrize("method, params", EXCLUDE_CASES)
+def test_leaving_out_no_fit_label_changes_nothing(frames, method, params):
+    want = _model(method, **params).fit_predict_fold(frames[method], FIT, JUNE)
+    # nothing, and a label outside the fit window
+    for exclude in ([], [("AAA", "2021-07-01")]):
+        got = _model(method, **params).fit_predict_fold(
+            frames[method], FIT, JUNE, exclude_labels=exclude
+        )
+        pd.testing.assert_frame_equal(got.predictions, want.predictions, check_exact=True)
+        assert got.n_fit_rows == want.n_fit_rows
+
+
+@pytest.mark.parametrize(
+    "method, params", EXCLUDE_CASES[:2] + [("nonlinear", {"init_model": "linear"})]
+)
+def test_an_excluded_label_is_fitted_as_if_it_were_unknown(frames, method, params):
+    f = frames[method]
+    full = _model(method, **params).fit_predict_fold(f, FIT, JUNE)
+    got = _model(method, **params).fit_predict_fold(f, FIT, JUNE, exclude_labels=EXCLUDED)
+    panel = f.panel.copy()
+    panel.loc[excluded_rows(panel, EXCLUDED), "y"] = np.nan
+    want = _model(method, **params).fit_predict_fold(Frames(panel, f.X), FIT, JUNE)
+    pd.testing.assert_frame_equal(got.predictions, want.predictions, check_exact=True)
+    assert got.n_fit_rows == want.n_fit_rows == full.n_fit_rows - len(EXCLUDED)
+    assert not np.array_equal(got.predictions["prediction"], full.predictions["prediction"])
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_an_excluded_label_leaves_every_other_fit_row_as_it_was(frames, monkeypatch, method):
+    # under risk_adjust='vol' the excluded labels still enter the volatility the other labels are
+    # divided by, so every other row is fitted on exactly the label it had
+    cls, seen = type(_model(method)), []
+    real = cls._fit
+
+    def spy(self, X_fit, y_fit, eval_set=None):
+        seen.append((X_fit.index, np.array(y_fit)))
+        return real(self, X_fit, y_fit, eval_set)
+
+    monkeypatch.setattr(cls, "_fit", spy)
+    for exclude in (None, EXCLUDED):
+        _model(method, risk_adjust="vol").fit_predict_fold(
+            frames[method], FIT, JUNE, exclude_labels=exclude
+        )
+    (index, y), (index_out, y_out) = seen
+    dropped = pd.MultiIndex.from_tuples([(pd.Timestamp(p), s) for s, p in EXCLUDED])
+    keep = ~index.isin(dropped)
+    assert keep.sum() == len(index) - len(EXCLUDED)
+    assert index_out.equals(index[keep])
+    assert np.array_equal(y_out, y[keep])
+
+
+def test_an_excluded_label_with_no_panel_row_is_refused(frames):
+    for pair in (("ZZZ", "2021-04-01"), ("AAA", "2021-04-03")):  # no such symbol; a Saturday
+        with pytest.raises(ValueError, match="no panel row"):
+            _model("linear").fit_predict_fold(frames["linear"], FIT, JUNE, exclude_labels=[pair])
 
 
 @pytest.mark.parametrize("method", METHODS)

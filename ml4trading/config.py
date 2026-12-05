@@ -44,6 +44,13 @@ class CostConfig:
     commission_per_share: float = 0.0035
     commission_min_per_order: float = 0.35
     borrow_rate_annual: float = 0.01  # charged on short notional, per held session
+    # square-root price impact when N users follow the same orders (ml4trading/impact.py): N
+    # (0 = off), the coefficient Y, each user's account, and whether the users' accounts grow
+    # with the simulated one (then Q = N x the order) instead of staying at impact_account
+    impact_users: float = 0.0
+    impact_coef: float = 1.0
+    impact_account: float = 20000.0
+    impact_compounding: bool = False
 
     @property
     def spread(self) -> float:
@@ -75,6 +82,12 @@ class TraderConfig:
     sizing_friction_theta: float = 2.0
     gross_exposure_cap: float = 1.0
     cost_safety_factor: float = 1.0
+    # impact-aware order rules (ml4trading/impact.py; both off by default). impact_aware: the
+    # cost gate and the sizing friction add each planned order's expected impact (rule A).
+    # participation_cap: every order is scaled down until its users' total Q is at most this
+    # fraction of the name's ADV (rule B; 0 = off)
+    impact_aware: bool = False
+    participation_cap: float = 0.0
 
 
 @dataclass(frozen=True)

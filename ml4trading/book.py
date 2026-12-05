@@ -4,13 +4,20 @@ The walk visits the decision periods in order, carrying ``equity`` (starts at th
 and the previous share book. At period t:
 
 1. TRADEABLE names are those with an entry price (open_px) and an exit price this period. The
-   trader turns their predictions into target weights (``ml4trading.trader``).
+   trader turns their predictions into target weights (``ml4trading.trader``): the run's own,
+   or the one ``traders`` gives the period (off by default).
 2. Held names that are not tradeable this period are CARRIED (``ml4trading.sizing``).
 3. Shares are sized at the entry prices against the budget: the whole equity when the run
    reinvests (the default), else min(capital, equity) -- gains above the capital basis stay in
-   cash.
+   cash. With a ``Sleeve`` (off by default) the budget is split every period: the sleeve's
+   fraction goes to its one symbol, sized under its own trader, and the rest to the model's
+   book, traded as an account of that size.
 4. Costs: each name's change of shares is split into entry/exit legs at its entry price
-   (``ml4trading.costs``); short notional pays a borrow fee per period.
+   (``ml4trading.costs``); short notional pays a borrow fee per period. Given the liquidity
+   inputs (``ml4trading.impact``), each order also pays its price impact (``impact``), and
+   the impact-aware order rules apply: rule A inside the trader and the sizing, rule B (the
+   participation cap) on the sized shares. The session-close exits of an intraday book pay no
+   impact.
 5. Gross P&L: shares x (exit - entry) + shares x entry x div_ret (longs receive dividends,
    shorts pay them). Overnight the exit is the next period's open, so a position held across
    periods telescopes exactly; intraday the exit is the period's close and the book is
@@ -21,12 +28,16 @@ and the previous share book. At period t:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+
 import numpy as np
 import pandas as pd
 
-from ml4trading.config import SESSION_MINUTES, TRADING_DAYS_PER_YEAR, RunConfig
+from ml4trading.config import SESSION_MINUTES, TRADING_DAYS_PER_YEAR, RunConfig, TraderConfig
 from ml4trading.costs import leg_amounts, leg_cost
-from ml4trading.sizing import size_shares
+from ml4trading.impact import LIQUIDITY_COLUMNS, OrderImpact, cap_participation, needs_liquidity
+from ml4trading.sizing import carried_value, size_shares
 from ml4trading.trader import target_weights
 
 #: One row per (period, symbol) held before or after the period's trades: the share change,
@@ -50,7 +61,41 @@ POSITION_COLUMNS = [
     "borrow",
     "traded",
     "session_end",
+    "impact",
 ]
+#: Per-period tallies of the impact model and its order rules, 0 without impact:
+#: ``impact_missing`` orders priced without a usable sigma / ADV (charged nothing),
+#: ``gate_passed`` / ``gate_dropped`` selected names passing the plain cost gate / failing only
+#: rule A's impact-aware one, ``orders`` / ``orders_capped`` orders before rule B / scaled down
+#: by it, ``entries_trimmed`` entry legs it trimmed back to the budget, ``over_budget`` 1 when
+#: nothing was left to trim.
+IMPACT_COUNTS = [
+    "impact_missing",
+    "gate_passed",
+    "gate_dropped",
+    "orders",
+    "orders_capped",
+    "entries_trimmed",
+    "over_budget",
+]
+
+
+@dataclass(frozen=True)
+class Sleeve:
+    """A fixed fraction of every period's budget held in one symbol beside the model's book: a
+    static mix, rebalanced each period. The sleeve is sized as a one-name book of
+    ``fraction`` x the budget at weight 1 under ``trader`` (its own per-name cap, sizing
+    friction and gross cap); the model's predictions are traded as an account of
+    (1 - ``fraction``) x the budget under the run's trader (its cost gate and sizing see that
+    smaller account). ``fraction`` 0 is the model's book alone, 1 the symbol held alone."""
+
+    symbol: str
+    fraction: float
+    trader: TraderConfig
+
+    def __post_init__(self):
+        if not 0.0 <= self.fraction <= 1.0:
+            raise ValueError(f"sleeve fraction {self.fraction} is outside [0, 1]")
 
 
 def periods_per_year(k: int) -> float:
@@ -61,14 +106,53 @@ def periods_per_year(k: int) -> float:
     return TRADING_DAYS_PER_YEAR * SESSION_MINUTES / k
 
 
-def run_book(predictions: pd.DataFrame, panel: pd.DataFrame, periods, cfg: RunConfig):
+def run_book(
+    predictions: pd.DataFrame,
+    panel: pd.DataFrame,
+    periods,
+    cfg: RunConfig,
+    liquidity: pd.DataFrame | None = None,
+    traders: Mapping[pd.Timestamp, TraderConfig] | None = None,
+    sleeve: Sleeve | None = None,
+):
     """Walk ``periods`` (period keys, ascending). ``predictions``: period, symbol, prediction.
     ``panel``: the labelled panel rows (``ml4trading.periods``) of every symbol that can be
-    predicted. Returns (per-period frame, long-form positions frame)."""
+    predicted. ``liquidity`` (``ml4trading.impact.liquidity``; None = no price impact): each
+    session's sigma and ADV per symbol, required when ``cfg`` charges or reacts to impact.
+    ``traders`` (None = none): {period: TraderConfig} -- each listed period is traded under
+    that trader instead of ``cfg.trader`` (its selection, caps, cost gate, sizing and order
+    rules), e.g. a month that holds fewer names or a sleeve with another per-name cap. A key
+    is any datetime-like (``pd.Timestamp(key)``: an np.datetime64, a date, a string); a key
+    that is no period of ``periods`` is ignored, so a schedule may run past the walk (e.g. to
+    the data's last session, which has no exit).
+    ``sleeve`` (None = none): a ``Sleeve``, the static mix of the module docstring, step 3;
+    its symbol must be in ``panel`` and in none of ``predictions``, and it takes no price
+    impact (``liquidity`` must be None).
+    Returns (per-period frame, long-form positions frame)."""
+    if traders is None:
+        traders = {}
+    else:
+        keyed = {pd.Timestamp(k): t for k, t in traders.items()}
+        if len(keyed) != len(traders):
+            raise ValueError("two keys of traders name the same period")
+        traders = keyed
+    if liquidity is None and any(
+        needs_liquidity(replace(cfg, trader=t)) for t in {cfg.trader, *traders.values()}
+    ):
+        raise ValueError("price impact or an impact-aware order rule needs the liquidity inputs")
+    if sleeve is not None:
+        if liquidity is not None:
+            raise ValueError("a sleeve takes no price impact: pass liquidity=None")
+        if (predictions["symbol"] == sleeve.symbol).any():
+            raise ValueError(f"the predictions already hold the sleeve's {sleeve.symbol}")
     periods = list(pd.DatetimeIndex(periods).sort_values())
     marks = panel[np.isfinite(panel["open_px"]) & (panel["open_px"] > 0)]
     marks = marks[np.isfinite(marks["exit_px"]) & (marks["exit_px"] > 0)]
     marks = marks[marks["period"].isin(set(periods))]
+    if liquidity is not None:
+        marks = marks.merge(
+            liquidity[LIQUIDITY_COLUMNS], on=["session", "symbol"], how="left", validate="m:1"
+        )
     marks_by_period = {p: g for p, g in marks.groupby("period", sort=False)}
     preds = predictions.dropna(subset=["prediction"])
     preds_by_period = {p: g for p, g in preds.groupby("period", sort=False)}
@@ -77,7 +161,7 @@ def run_book(predictions: pd.DataFrame, panel: pd.DataFrame, periods, cfg: RunCo
     for p in periods:
         last_of_session[session_of[p]] = p
 
-    costs, trader = cfg.costs, cfg.trader
+    costs = cfg.costs
     borrow_per_period = costs.borrow_rate_annual / periods_per_year(cfg.K)
     equity = float(cfg.capital)
     prev: dict = {}
@@ -85,6 +169,7 @@ def run_book(predictions: pd.DataFrame, panel: pd.DataFrame, periods, cfg: RunCo
     rows, pos_rows = [], []
     prev_session = None
     for p in periods:
+        trader = traders.get(p, cfg.trader)
         equity_before = equity
         m = marks_by_period.get(p)
         if m is None:
@@ -96,9 +181,24 @@ def run_book(predictions: pd.DataFrame, panel: pd.DataFrame, periods, cfg: RunCo
         exits = dict(zip(m["symbol"], m["exit_px"].astype(float), strict=True))
         divs = dict(zip(m["symbol"], m["div_ret"].astype(float), strict=True))
         budget = equity if cfg.reinvest else min(cfg.capital, equity)
+        impact = aware = None
+        tally = dict.fromkeys(IMPACT_COUNTS, 0)
+        if liquidity is not None:
+            impact = OrderImpact(
+                costs,
+                dict(zip(m["symbol"], m["sigma"].astype(float), strict=True)),
+                dict(zip(m["symbol"], m["adv"].astype(float), strict=True)),
+                equity_before,
+            )
+            aware = impact if trader.impact_aware else None
         if equity <= 0:
             shares: dict = {}
         else:
+            model_budget, model_capital, model_prev = budget, cfg.capital, prev
+            if sleeve is not None:  # the model's part of the account (module docstring, 3)
+                model_budget = budget * (1.0 - sleeve.fraction)
+                model_capital = cfg.capital * (1.0 - sleeve.fraction)
+                model_prev = {sym: n for sym, n in prev.items() if sym != sleeve.symbol}
             scored = preds_by_period.get(p)
             weights = {}
             if scored is not None:
@@ -107,19 +207,32 @@ def run_book(predictions: pd.DataFrame, panel: pd.DataFrame, periods, cfg: RunCo
                     s.sort_values("symbol", kind="stable"),
                     trader=trader,
                     costs=costs,
-                    capital=budget if cfg.reinvest else cfg.capital,
+                    capital=model_budget if cfg.reinvest else model_capital,
                     hold_overnight=cfg.hold_overnight,
+                    impact=aware,
                 )
-            carried = {sym: last_price.get(sym, np.nan) for sym in prev if sym not in prices}
+            carried = {sym: last_price.get(sym, np.nan) for sym in model_prev if sym not in prices}
             shares = size_shares(
                 weights,
                 prices,
-                budget,
-                prev,
+                model_budget,
+                model_prev,
                 carried,
                 trader=trader,
                 costs=costs,
+                impact=aware,
             )
+            if sleeve is not None:
+                shares |= _sleeve_shares(sleeve, budget, prices, prev, last_price, costs)
+            if impact is not None and trader.participation_cap > 0:
+                # the sizing's own budget (sizing.dollar_targets): what the trim may refill
+                limit = trader.gross_exposure_cap * budget - carried_value(prev, carried)
+                shares, counts = cap_participation(
+                    prev, shares, prices, impact, trader.participation_cap, limit
+                )
+                tally |= counts
+        if aware is not None:
+            tally |= aware.counts
 
         # per-symbol accounting: every name held before or after this period's trades
         flatten = not cfg.hold_overnight and last_of_session[session_of[p]] == p
@@ -143,6 +256,7 @@ def run_book(predictions: pd.DataFrame, panel: pd.DataFrame, periods, cfg: RunCo
                 "close_commission": 0.0,
                 "borrow": 0.0,
                 "traded": 0.0,
+                "impact": 0.0,
             }
             if px is not None:  # a carried name (no price) cannot trade
                 entry, exit_ = leg_amounts(before, after)
@@ -150,6 +264,9 @@ def run_book(predictions: pd.DataFrame, panel: pd.DataFrame, periods, cfg: RunCo
                 r["exit_spread"], r["exit_commission"] = leg_cost(0.0, exit_, px, costs)
                 r["traded"] = (entry + exit_) * px
                 r["gross"] = after * (exits[sym] - px) + after * px * divs[sym]
+                if impact is not None and entry + exit_ > 0:
+                    r["impact"] = impact.cost(sym, entry + exit_, px)
+                    tally["impact_missing"] += not impact.usable(sym)
             mark = px if px is not None else last_price.get(sym, np.nan)
             if after < 0 and mark == mark:
                 r["borrow"] = abs(after) * mark * borrow_per_period
@@ -169,7 +286,8 @@ def run_book(predictions: pd.DataFrame, panel: pd.DataFrame, periods, cfg: RunCo
         gross = sum(r["gross"] for r in recs)
         borrow = sum(r["borrow"] for r in recs)
         traded = sum(r["traded"] for r in recs)
-        net = gross - spread_cost - commission - borrow
+        impact_cost = sum(r["impact"] for r in recs)
+        net = gross - spread_cost - commission - borrow - impact_cost
         equity = equity_before + net
         rows.append(
             {
@@ -185,6 +303,8 @@ def run_book(predictions: pd.DataFrame, panel: pd.DataFrame, periods, cfg: RunCo
                 "equity": equity,
                 "n_positions": sum(1 for n in shares.values() if n),
                 "traded_notional": traded,
+                "impact_cost": impact_cost,
+                **tally,
             }
         )
         for r in recs:
@@ -195,6 +315,19 @@ def run_book(predictions: pd.DataFrame, panel: pd.DataFrame, periods, cfg: RunCo
     book = pd.DataFrame(rows)
     positions = pd.DataFrame(pos_rows, columns=POSITION_COLUMNS)
     return book, positions
+
+
+def _sleeve_shares(
+    sleeve: Sleeve, budget: float, prices: dict, prev: dict, last_price: dict, costs
+) -> dict:
+    """The sleeve's shares this period: its symbol at weight 1 of ``sleeve.fraction`` x
+    ``budget``, sized like any one-name book (carried at its last price when it has none)."""
+    sym = sleeve.symbol
+    held = {sym: prev[sym]} if prev.get(sym) else {}
+    weights = {sym: 1.0} if sym in prices else {}
+    carried = {sym: last_price.get(sym, np.nan) for sym in held if sym not in prices}
+    part = budget * sleeve.fraction
+    return size_shares(weights, prices, part, held, carried, trader=sleeve.trader, costs=costs)
 
 
 def daily_values(
@@ -254,7 +387,7 @@ def daily_values(
         pos = sessions.get_loc(b.period)
         days = sessions[pos : pos + n]
         bounds = sessions[pos + 1 : pos + n + 1]  # each day's open-to-open end
-        costs = b.spread_cost + b.commission + b.borrow
+        costs = b.spread_cost + b.commission + b.borrow + getattr(b, "impact_cost", 0.0)
         change = np.zeros(len(days))  # cumulative mark-to-market P&L at each day's END
         held = held_by_period.get(b.period)
         for h in [] if held is None else held.itertuples(index=False):

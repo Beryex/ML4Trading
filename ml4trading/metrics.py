@@ -12,7 +12,8 @@
   after the market exposure beta), with its t-statistic.
 * Trades (``trade_stats``): a trade runs from the period a symbol's position opens from flat
   (or flips sign) to the period it is flat again (or flips); adds and trims inside it belong to
-  it. Its P&L is its gross P&L minus every entry and exit cost and borrow fee it incurred. The
+  it. Its P&L is its gross P&L minus every entry and exit cost (price impact included, split
+  between a sign flip's exit and entry by their shares) and borrow fee it incurred. The
   hit rate is the share of COMPLETED trades with P&L > 0; positions still open at the end are
   counted separately (a buy-and-hold book has none completed, so no hit rate).
 """
@@ -23,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 from ml4trading.config import SESSION_MINUTES, TRADING_DAYS_PER_YEAR
+from ml4trading.costs import leg_amounts
 
 
 def sharpe(returns, per_year: float = TRADING_DAYS_PER_YEAR) -> float:
@@ -73,6 +75,9 @@ def trades(positions: pd.DataFrame) -> tuple[pd.DataFrame, int]:
         pnl, length, start, is_open = 0.0, 0, None, False
         entry_cost = (g["entry_spread"] + g["entry_commission"]).to_numpy()
         exit_cost = (g["exit_spread"] + g["exit_commission"]).to_numpy()
+        if "impact" in g and g["impact"].any():
+            entry_impact, exit_impact = _impact_legs(g)
+            entry_cost, exit_cost = entry_cost + entry_impact, exit_cost + exit_impact
         close_cost = (g["close_spread"] + g["close_commission"]).to_numpy()
         session_end = g["session_end"].to_numpy(dtype=bool)
         for i, (period, before, after, gross, borrow) in enumerate(g[cols].itertuples(index=False)):
@@ -94,6 +99,18 @@ def trades(positions: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     frame["start"] = pd.to_datetime(frame["start"])
     frame["end"] = pd.to_datetime(frame["end"])
     return frame, open_at_end
+
+
+def _impact_legs(g: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Each row's ``impact`` split onto its entry and exit legs (``ml4trading.costs``) in
+    proportion to their shares (one order, one impact rate: a sign flip's exit and entry pay it
+    alike)."""
+    legs = [leg_amounts(b, a) for b, a in zip(g["prev_shares"], g["shares"], strict=True)]
+    entry, exit_ = np.array(legs, dtype=float).reshape(-1, 2).T
+    impact = g["impact"].to_numpy(dtype=float)
+    total = entry + exit_
+    share = np.divide(entry, total, out=np.zeros_like(total), where=total > 0)
+    return impact * share, impact * (1.0 - share)
 
 
 def _trade_summary(done: pd.DataFrame, open_at_end: int) -> dict:
@@ -159,6 +176,7 @@ def summarize(
         "total_borrow": float(book["borrow"].sum()),
         "total_traded_notional": float(book["traded_notional"].sum()),
         "max_daily_residual": float(daily["residual"].abs().max()),
+        "total_impact": float(book["impact_cost"].sum()) if "impact_cost" in book else 0.0,
     }
     if benchmark is not None:
         out.update(alpha_beta(net, benchmark, TRADING_DAYS_PER_YEAR))

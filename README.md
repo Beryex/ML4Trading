@@ -8,19 +8,71 @@ into a portfolio; a backtest buys and sells whole shares, pays commissions and s
 reports what the strategy would have earned. Every model is refit monthly on a rolling window
 and judged only on the month after its training data ends.
 
-## Quick start
+[Install](#install) · [Data access](#data-access) · [Running the pipeline](#running-the-pipeline)
+· [Reproducing the report's tables and figures](#reproducing-the-reports-tables-and-figures) ·
+[Code layout](#code-layout)
+
+## Install
+
+Python 3.11 or later (`requires-python` in `pyproject.toml`); the commands use 3.12. From a
+fresh clone:
 
 ```bash
-uv venv --python 3.12 && uv pip install -e ".[dev]"   # or: pip install -e ".[dev]"
-# the nonlinear model's LightGBM needs OpenMP; on macOS: brew install libomp
-# put the dataset under data/ (see DATA.md), then
-python -m ml4trading.data verify
-python -m ml4trading.train --method investment --out runs/investment
-python -m ml4trading.backtest --run runs/investment
-pytest
+git clone https://github.com/Beryex/ML4Trading.git
+cd ML4Trading
+uv venv --python 3.12                 # or: python3.12 -m venv .venv
+source .venv/bin/activate
+uv pip install -e ".[dev,plot]"       # or: pip install -e ".[dev,plot]"
+python -m pytest -q                   # the test suite, on synthetic data
 ```
 
-## How it works
+- The dependencies are in `pyproject.toml`: numpy, pandas, LightGBM, Optuna,
+  pandas-market-calendars, pyarrow, PyYAML and scikit-learn. The `dev` extra adds pytest and
+  ruff; the `plot` extra adds matplotlib, which `ml4trading.plot` and the figure scripts of
+  `scripts/final/` need.
+- The nonlinear model's LightGBM needs OpenMP; on macOS: `brew install libomp`.
+- Every command below runs from the repository root, in this environment.
+
+## Data access
+
+The repository ships no data. The dataset -- 30-minute bars, dividends and the universe of 552
+US-listed symbols from 2016-01-04 to 2026-08-31; `DATA.md` is its card -- is derived from
+licensed market data and cannot be redistributed. Graders and course staff who need it can
+obtain a copy from the team. Put it under `data/` (or point `ML4T_DATA_DIR`, or a command's
+`--data-dir`, at it) and check the copy against its manifest:
+
+```bash
+python -m ml4trading.data verify
+```
+
+Without the dataset, what runs is the test suite: `tests/conftest.py` builds a small synthetic
+dataset in the same on-disk layout, and the unit and end-to-end tests run on it. Training,
+backtesting and every script under `scripts/` need the dataset.
+
+## Running the pipeline
+
+A run is trained walk-forward, then backtested:
+
+```bash
+python -m ml4trading.train --method investment --out runs/investment
+python -m ml4trading.backtest --run runs/investment
+python -m ml4trading.plot --run runs/investment="Buy-and-hold VOO" --out runs/investment.png
+```
+
+- `train` fits and predicts every month of the test path and writes `<out>/run.json` (the
+  configuration and the folds) and one `folds/F<YYYY-MM>/` per test month: `fold.json` (the
+  windows, every candidate's score and the choice), `universe.json`, the month's
+  `predictions.parquet`, the validation outputs (`val/`, below) and a learned model's fitted
+  estimator (`model/`).
+- `backtest` trades the concatenated test months as one account and writes `<run>/backtest/`:
+  `metrics.json`, `by_year.csv`, `daily.csv` (the account valued every session), `book.csv` and
+  `positions.csv`.
+- `plot` (the `plot` extra) draws backtested runs' account values, one `--run DIR=LABEL` each;
+  `compare` and `diagnose` are below.
+- The methods: `investment`, `investment_tech` and `momentum` (the baselines), `linear` and
+  `nonlinear` (the learned models). `runs/` is git-ignored.
+
+### How it works
 
 ```
 30-min bars ──> periods ──> folds ──> universe ──> model ──> trader ──> shares ──> book ──> metrics
@@ -67,17 +119,14 @@ pytest
 All knobs and their defaults live in `ml4trading/config.py`; `--set key=value` overrides one
 (`--set capital=10000`, `--set costs.spread_bps=2`).
 
-## The baselines
+### The baselines
 
 Two buy-and-hold benchmarks a learned model has to beat: `investment` holds VOO (S&P 500) and
-`investment_tech` QQQ (Nasdaq-100). Measured with the defaults above on the full dataset (test
-path 2020-01-02 to 2026-08-28, 1,673 sessions -- the data's last session, 2026-08-31, has no
-next open to exit at; `runs/<method>/backtest/metrics.json`):
-
-| method | net Sharpe | net profit | cumulative return | max drawdown | alpha vs VOO | beta |
-|---|---:|---:|---:|---:|---:|---:|
-| `investment` (VOO) | 0.852 | $31,924 | +159.6 % | −31.9 % | −0.0 % | 0.99 |
-| `investment_tech` (QQQ) | 0.895 | $49,006 | +245.0 % | −36.6 % | +2.5 % | 1.17 |
+`investment_tech` QQQ (Nasdaq-100). `momentum` predicts each stock's return by its previous
+period's (`K = 1950` by default, a weekly rebalance; `--set K=390` is the daily version and
+`--set model.reverse=true` bets on reversal). On the full dataset the test path runs from
+2020-01-02 to 2026-08-28, 1,673 sessions: the data's last session, 2026-08-31, has no next open
+to exit at. A run's metrics are in `runs/<method>/backtest/metrics.json`.
 
 Whether one run's Sharpe really beats another's is a statistical question over a short sample.
 `python -m ml4trading.compare --run runs/linear --run runs/investment_tech` reads the two runs'
@@ -88,7 +137,7 @@ Ledoit & Wolf 2008 is the robust alternative, not implemented). Given `--trials-
 deflated Sharpe ratio (Bailey & López de Prado 2014): the probability that its true Sharpe beats
 the best of that many trials without any skill. It writes nothing into the runs.
 
-## The learned models
+### The learned models
 
 `linear` and `nonlinear` predict each stock's next open-to-open return (K = 390, held overnight)
 from about 190 daily features, refitted every fold on every stock of the pool; the fold's
@@ -268,7 +317,7 @@ python -m ml4trading.train --method linear --grid grids/linear.yaml --out runs/l
 python -m ml4trading.backtest --run runs/linear
 ```
 
-### Hyperparameter search
+#### Hyperparameter search
 
 `--hpo-hours H` searches `nonlinear`'s parameters per fold in place of a grid. Each fold runs an
 [Optuna](https://optuna.org) study (the TPE sampler, seeded with 0) over its share of the budget:
@@ -324,7 +373,7 @@ python -m ml4trading.train --method nonlinear --out runs/nonlinear --hpo-hours 1
 - HPO needs `--method nonlinear`, no `--grid` and a positive H; any other request is refused
   before the data is loaded.
 
-### Validation diagnostics
+#### Validation diagnostics
 
 A fold's validation Sharpe says how a candidate did, not why. For every fold, `train` also keeps
 what the chosen candidate's validation pass produced (nothing is refitted):
@@ -371,19 +420,7 @@ python -m ml4trading.diagnose --run runs/nonlinear
 - `summary.md`: the mean and median `val_net_sharpe`, the means of the headline diagnostics (a
   fold where one is undefined is not counted in its mean) and the 20 top-ranked features.
 
-## Reproducing the Initial ML Solution
-
-`scripts/initial_ml/` trains and backtests every run of the Initial ML Solution writeup:
-- the six baselines on the 502- and 552-symbol universes;
-- two three-feature linear baselines (`feature_set: three_feature`);
-- the per-fold-tuned `linear` and `nonlinear` grids;
-- the frozen `linear` (v29) and `nonlinear` hybrid (P3b) configurations;
-- the validation-selected splices.
-
-It then rebuilds the writeup's tables from the saved outputs. `scripts/initial_ml/README.md` has
-the commands. The runs go to `runs/` and the tables to `results/`; neither is committed.
-
-## Adding a model
+### Adding a model
 
 1. Subclass `ml4trading.models.Model` and implement `fit_predict_fold(frames, fit_window,
    predict_window)` (the contract is in `ml4trading/models/base.py`). `frames`, built once per
@@ -410,14 +447,64 @@ the commands. The runs go to `runs/` and the tables to `results/`; neither is co
    the frames are built from (`Model.FRAME_PARAMS`, such as `model.hold_overnight`) is fixed for
    the run and cannot be searched.
 
-## Repository layout
+## Reproducing the report's tables and figures
+
+Two stages, both run from the repository root with the dataset in `data/` and the `plot` extra
+installed:
+
+1. **The Initial ML Solution's runs** -- `scripts/initial_ml/README.md` trains and backtests every
+   run the final experiments start from and rebuilds that writeup's tables (`results/initial_ml/`):
+   the six baselines on the 502- and 552-symbol universes; two three-feature linear baselines
+   (`feature_set: three_feature`); the per-fold-tuned `linear` and `nonlinear` grids; the frozen
+   `linear` (v29) and `nonlinear` hybrid (P3b) configurations; the validation-selected splices.
+   The runs go to `runs/`, the reported ones under `runs/report/`.
+2. **The final report and slides** -- `scripts/final/README.md` gives one command per table and
+   figure, the order to run them in and what each writes under `results/final/` (`tables/`,
+   `figures/`). They re-trade the runs' saved predictions; for example:
+
+   ```bash
+   python scripts/final/p0_0_reproduce.py      # every reported method, checked against its run
+   ```
+
+   The field-pilot analyses among them also read the pilot's own folder (participants'
+   decisions), which is not distributed.
+
+The field pilot's daily data, ledger, recommendations and emails are in
+`scripts/field_eval/README.md`. Runs, tables and figures are git-ignored: the repository holds the
+code that makes them, not its outputs.
+
+## Code layout
 
 ```
-ml4trading/   the package (one module per stage above, models/ for the methods, features/ for
-              the learned models' inputs)
-grids/        the learned models' per-fold hyperparameter grids
-tests/        unit and end-to-end tests on a synthetic dataset (no real data needed)
-scripts/      scripts/initial_ml/: the runs and tables of the Initial ML Solution;
-              scripts/field_eval/: the field pilot and the order-rule variants
-DATA.md       the dataset card: contents, construction, known limitations
+ml4trading/              the package; one module per stage of "How it works"
+  config.py              every knob and its default (--set key=value)
+  data.py                the dataset's readers and `verify`
+  periods.py, folds.py   bars -> decision periods and their labels; the walk-forward calendar
+  selector.py            each fold's universe
+  models/                the model interface and registry, the constant portfolios (investment,
+                         investment_tech), momentum, and learned/: linear, nonlinear and their
+                         label, horizon, volatility-scaling and smoothing options
+  features/              the learned models' inputs: ML4Investment's (daily.py, indicators.py,
+                         build.py), the literature's (slow.py) and the named feature_sets/
+  trader.py, sizing.py   predictions -> target weights -> whole shares
+  book.py, costs.py      the integer-share book and its trading costs
+  impact.py              square-root price impact and the participation cap (off by default)
+  metrics.py             a book's performance metrics
+  train.py, hpo.py       walk-forward training; the per-fold hyperparameter search
+  backtest.py            one continuous book over the test months
+  pipeline.py            what training and backtesting share
+  diagnostics.py, importance.py, diagnose.py
+                         validation diagnostics, feature importance and their report
+  significance.py, compare.py
+                         paired Sharpe test and deflated Sharpe ratio
+  plot.py                account value of backtested runs
+  testing.py             the causality check every model should pass
+grids/                   the learned models' per-fold hyperparameter grids
+tests/                   unit and end-to-end tests on a synthetic dataset (conftest.py builds it)
+scripts/initial_ml/      the Initial ML Solution's runs and tables (README.md)
+scripts/field_eval/      the field pilot and the order-rule variants (README.md,
+                         PILOT_PROTOCOL.md)
+scripts/final/           the final experiments, their figures and the demo (README.md)
+DATA.md                  the dataset card: contents, construction, known limitations
+pyproject.toml           the package, its dependencies and extras, pytest and ruff settings
 ```

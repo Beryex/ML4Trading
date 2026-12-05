@@ -20,6 +20,8 @@ targeted: a held name above its floor keeps its shares unless selling down impro
 dollar mismatch |shares x price - target| by more than theta x the cost of the sale; then any
 kept name breaching the per-name cap or the budget is trimmed share by share (largest dollar
 overweight first) back towards its floor. New entries, exits and sign flips always execute.
+Impact-aware (rule A of ``ml4trading.impact``): the trading cost in both friction checks also
+counts the impact of the order's shares.
 """
 
 from __future__ import annotations
@@ -66,13 +68,23 @@ def dollar_targets(
     return {}
 
 
+def carried_value(prev: dict, carried: dict) -> float:
+    """What the carried names reserve out of the budget: their previous shares at their last
+    observed price (``carried``: {symbol: that price})."""
+    return sum(abs(prev[s]) * px for s, px in carried.items() if prev.get(s) and _usable(px))
+
+
 def _floor(target: float, px: float) -> int:
     return math.floor(target / px + 1e-9)
 
 
-def _friction(entry_sh: float, exit_sh: float, px: float, costs: CostConfig) -> float:
+def _friction(
+    entry_sh: float, exit_sh: float, px: float, costs: CostConfig, impact=None, sym=None
+) -> float:
     spread, comm = leg_cost(entry_sh, exit_sh, px, costs)
-    return spread + comm
+    if impact is None:
+        return spread + comm
+    return spread + comm + impact.cost(sym, entry_sh + exit_sh, px)
 
 
 def size_shares(
@@ -84,12 +96,14 @@ def size_shares(
     *,
     trader: TraderConfig,
     costs: CostConfig,
+    impact=None,
 ) -> dict:
     """{symbol: signed shares} for the period (module docstring). ``carried`` maps each held
     name with no price this period to its last observed price; those names come back with
-    their previous shares unchanged."""
+    their previous shares unchanged. ``impact`` (the period's ``ml4trading.impact.OrderImpact``,
+    given only under rule A) adds each order's impact to the friction checks."""
     out: dict = {s: prev[s] for s in carried if prev.get(s)}
-    reserved = sum(abs(prev[s]) * px for s, px in carried.items() if prev.get(s) and _usable(px))
+    reserved = carried_value(prev, carried)
     targets = dollar_targets(weights, prices, capital, reserved, trader)
     theta = float(trader.sizing_friction_theta)
     cap_notional = capital * trader.max_symbol_weight
@@ -110,7 +124,7 @@ def size_shares(
                 n = abs(p)  # the greedy owns the buy-up, at its friction
             elif abs(p) > b:
                 improvement = abs(abs(p) * px - t) - abs(b * px - t)
-                if improvement < theta * _friction(0.0, abs(p) - b, px, costs):
+                if improvement < theta * _friction(0.0, abs(p) - b, px, costs, impact, s):
                     n = abs(p)  # selling down is not worth its cost: keep
         base[s] = float(b)
         counts[s] = n
@@ -151,7 +165,9 @@ def size_shares(
             if s in prev_abs:
                 e0, x0 = leg_amounts(prev_abs[s], n)
                 e1, x1 = leg_amounts(prev_abs[s], n + 1.0)
-                mtc = _friction(e1, x1, px, costs) - _friction(e0, x0, px, costs)
+                mtc = _friction(e1, x1, px, costs, impact, s) - _friction(
+                    e0, x0, px, costs, impact, s
+                )
             if deficit < px / 2.0 - 1e-9 + theta * mtc:  # (d)
                 continue
             if best is None or deficit > best_deficit:
